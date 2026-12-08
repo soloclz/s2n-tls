@@ -667,6 +667,66 @@ impl Builder {
         Ok(self)
     }
 
+    /// Set a callback function to provide the CRL for each received certificate.
+    ///
+    /// Corresponds to [`s2n_config_set_crl_lookup_cb`], but the rust callback
+    /// can only perform in synchronous mode.
+    #[cfg(feature = "unstable-crl")]
+    pub fn set_crl_lookup_callback_sync<T: 'static + CrlLookupCallbackSync>(
+        &mut self,
+        handler: T,
+    ) -> Result<&mut Self, Error> {
+        unsafe extern "C" fn crl_lookup_cb(
+            lookup: *mut s2n_crl_lookup,
+            context: *mut core::ffi::c_void,
+        ) -> libc::c_int {
+            // Cloned Configs share one context, so only take a shared
+            // reference: a `&mut` would be UB under concurrent handshakes.
+            let context = &*(context as *const Context);
+            let lookup = CrlLookup::from_ptr(lookup);
+            let crl = context
+                .crl_lookup_callback_sync
+                .as_ref()
+                .and_then(|callback| callback.lookup(&lookup));
+            let result = match crl {
+                // SAFETY: s2n-tls dereferences this pointer only in
+                // s2n_x509_validator_verify_cert_chain, which runs in the same
+                // s2n_negotiate call as this callback. The crl borrows from
+                // the callback, which the config context owns, and the
+                // connection holds its config for that whole call. Afterwards
+                // the pointer stays in the validator's crl_lookup_list but is
+                // never read: s2n_x509_validator_wipe frees the list without
+                // dereferencing it. An asynchronous lookup would keep the
+                // pointer across calls and needs a different guarantee.
+                Some(crl) => s2n_crl_lookup_set(lookup.as_ptr(), crl.as_ptr()),
+                None => s2n_crl_lookup_ignore(lookup.as_ptr()),
+            };
+            match result.into_result() {
+                Ok(_) => CallbackResult::Success.into(),
+                Err(_) => CallbackResult::Failure.into(),
+            }
+        }
+
+        let handler = Box::new(handler);
+        let context = unsafe {
+            // SAFETY: usage of context_mut is safe in the builder, because while
+            // it is being built, the Builder is the only reference to the config.
+            self.config.context_mut()
+        };
+        context.crl_lookup_callback_sync = Some(handler);
+
+        unsafe {
+            s2n_config_set_crl_lookup_cb(
+                self.as_mut_ptr(),
+                Some(crl_lookup_cb),
+                self.config.context() as *const _ as *mut c_void,
+            )
+            .into_result()?;
+        }
+
+        Ok(self)
+    }
+
     /// Set a callback function to perform custom cert validation synchronously.
     ///
     /// Corresponds to [`s2n_config_set_cert_validation_cb`], but the rust callback
@@ -1265,6 +1325,8 @@ pub(crate) struct Context {
     pub(crate) cert_validation_callback_sync: Option<Box<dyn CertValidationCallbackSync>>,
     #[cfg(feature = "unstable-crl")]
     pub(crate) cert_validation_callback: Option<Box<dyn CertValidationCallback>>,
+    #[cfg(feature = "unstable-crl")]
+    pub(crate) crl_lookup_callback_sync: Option<Box<dyn CrlLookupCallbackSync>>,
     #[cfg(feature = "unstable-events")]
     pub(crate) event_subscriber: Option<Box<dyn crate::events::EventSubscriber>>,
 }
@@ -1293,6 +1355,8 @@ impl Default for Context {
             cert_validation_callback_sync: None,
             #[cfg(feature = "unstable-crl")]
             cert_validation_callback: None,
+            #[cfg(feature = "unstable-crl")]
+            crl_lookup_callback_sync: None,
             #[cfg(feature = "unstable-events")]
             event_subscriber: None,
         }

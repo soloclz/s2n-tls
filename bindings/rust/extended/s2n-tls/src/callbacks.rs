@@ -43,6 +43,11 @@ mod cert_validation;
 #[cfg(feature = "unstable-crl")]
 pub use cert_validation::*;
 
+#[cfg(feature = "unstable-crl")]
+mod crl;
+#[cfg(feature = "unstable-crl")]
+pub use crl::*;
+
 /// Convert the connection pointer provided to a callback into a Connection
 /// and Context useable with the Rust bindings.
 ///
